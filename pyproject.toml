@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "local-agent-gateway"
+version = "0.0.2"
+description = "Local Agent Administration Gateway — synthetic-data prototype"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "Proprietary — internal prototype" }
+# The gateway core has no third-party runtime dependencies (standard library only).
+dependencies = []
+
+[project.optional-dependencies]
+# MCP transport adapter. PROPOSED — NOT APPROVED OR INSTALLED.
+# Exact version to be pinned (with hashes) at approval time; see docs/dependencies.md.
+mcp = ["mcp>=1.0,<2"]
+
+[project.scripts]
+local-agent-gateway = "local_agent_gateway.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

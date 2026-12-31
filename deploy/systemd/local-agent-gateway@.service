@@ -1,0 +1,74 @@
+# PROPOSED — v0.0.2 prototype. NOT INSTALLED, NOT ACTIVATED, NOT APPROVED.
+# Administrator-only. See deploy/README.md for prerequisites and verification.
+#
+# One instance per accepted socket connection (one gateway session).
+# Every directive below must be verified independently after installation
+# (systemd-analyze security, and the checks in deploy/README.md).
+
+[Unit]
+Description=Local Agent Administration Gateway session %i (PROPOSED prototype)
+Documentation=file:///opt/local-agent-gateway/docs/architecture.md
+
+[Service]
+Type=simple
+User=agent-gateway
+Group=agent-gateway
+# No supplementary groups: agent-gateway must not share a group with agent-pilot files.
+SupplementaryGroups=
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+# Root-owned virtual environment containing the gateway package and the
+# approved, hash-pinned MCP SDK (see docs/dependencies.md). -I: isolated mode
+# (ignores PYTHON* environment variables, user site-packages and the CWD).
+ExecStart=/opt/local-agent-gateway/.venv/bin/python -I -m local_agent_gateway --config /etc/local-agent-gateway/gateway.json serve-mcp
+WorkingDirectory=/var/lib/local-agent-gateway/workspace
+
+# --- Session lifecycle (independent of gateway code) ---
+RuntimeMaxSec=3600
+KillMode=control-group
+TimeoutStopSec=10
+Restart=no
+
+# --- Privilege ---
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+MemoryDenyWriteExecute=yes
+
+# --- Network (applies to the gateway and every worker) ---
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+
+# --- Filesystem ---
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ReadWritePaths=/var/lib/local-agent-gateway/workspace /var/log/local-agent-gateway
+ReadOnlyPaths=/etc/local-agent-gateway /opt/local-agent-gateway
+InaccessiblePaths=-/home/agent-pilot
+UMask=0027
+
+# bubblewrap (isolation "bwrap") needs to create user/mount/pid/net namespaces,
+# so RestrictNamespaces= and a strict SystemCallFilter= are NOT set here.
+# Verify on the target host whether an equivalent filter can be applied.
+# SystemCallArchitectures=native is safe:
+SystemCallArchitectures=native
+
+# --- Resources ---
+TasksMax=32
+MemoryMax=512M
+CPUQuota=100%
+LimitCORE=0

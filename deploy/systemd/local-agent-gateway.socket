@@ -1,0 +1,23 @@
+# PROPOSED — v0.0.2 prototype. NOT INSTALLED, NOT ACTIVATED, NOT APPROVED.
+# Administrator-only. See deploy/README.md.
+#
+# The transport (tunnel-client, running as agent-pilot) connects to this
+# socket. Each connection starts a separate gateway instance under the
+# agent-gateway account, so the gateway never inherits the transport's
+# environment, credentials or file descriptors. One connection = one session.
+
+[Unit]
+Description=Local Agent Administration Gateway MCP socket (PROPOSED prototype)
+
+[Socket]
+ListenStream=/run/local-agent-gateway/mcp.sock
+Accept=yes
+SocketUser=agent-gateway
+SocketGroup=agent-pilot
+SocketMode=0660
+DirectoryMode=0750
+MaxConnections=1
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

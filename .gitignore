@@ -1,0 +1,26 @@
+# Python build and cache artefacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.coverage
+htmlcov/
+
+# Local, deployment-specific configuration (examples live in config/*.example.json)
+config/*.local.json
+config/gateway.json
+config/policy.json
+
+# Runtime data: audit logs and workspaces are never committed
+*.jsonl
+audit/
+workspace/
+
+# Credentials must never be stored in this repository
+*.pem
+*.key
+.env
+.env.*
