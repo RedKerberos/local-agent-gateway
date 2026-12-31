@@ -33,11 +33,40 @@ Argument kinds:
 * ``workspace_path`` — validated by :meth:`Workspace.check_exec_path` and
   passed as ``./<path>``.
 
-Load-time executable checks (fail closed): absolute normalised path with no
-symbolic links; a regular, executable file; not setuid/setgid; not group- or
-world-writable; not inside the workspace; and not one of the forbidden
-programs (shells, interpreters, privilege tools, launchers, network clients,
-or tools able to execute other programs).
+Capability catalogue (GW-007). Every command must declare ``access``:
+
+* ``none`` — touches no workspace path (e.g. ``date``); may not take path
+  arguments;
+* ``read_workspace`` — reads workspace paths; requires the grant scopes
+  ``command_execute`` and ``workspace_read``;
+* ``write_workspace`` — may modify the workspace; additionally requires
+  ``workspace_write``.
+
+Network or privileged capabilities cannot be declared at all. Optional
+``audit_args: "record"`` marks text arguments as non-sensitive (default:
+only their length is audited). ``sha256`` pins the executable's content.
+
+Executable trust (fail closed, at load time):
+
+* absolute normalised path with no symbolic links; a regular, executable
+  file; not setuid/setgid; not inside the workspace; not one of the
+  forbidden programs (shells, interpreters, privilege tools, launchers,
+  network clients, tools able to execute other programs);
+* neither the file nor any parent directory is writable by the gateway
+  account, or group/world-writable;
+* ``executable_trust: "strict"`` (deployment default) additionally requires
+  the file and every parent directory to be owned by root, and a ``sha256``
+  pin for every command; ``"development"`` relaxes only these two
+  requirements (needed inside the managed sandbox, where host root appears
+  as an unmapped UID) and is reported by ``session_status``;
+* a pinned ``sha256`` must match.
+
+At execution time the executable's identity (device, inode, size, mtime,
+mode, owner) is compared with the load-time fingerprint; any change denies
+execution. A residual window remains between that check and ``execve``; it
+is closed only by OS confinement (read-only ``/usr`` via systemd
+``ProtectSystem=strict`` and the bubblewrap read-only bind), see
+docs/threat-model.md.
 """
 
 from __future__ import annotations
@@ -74,7 +103,15 @@ FORBIDDEN_EXECUTABLE_RE = re.compile(
 )
 
 ARG_KINDS = ("text", "workspace_path")
-_COMMAND_KEYS = {"executable", "description", "fixed_args", "args", "timeout_s"}
+ACCESS_LEVELS = ("none", "read_workspace", "write_workspace")
+REQUIRED_SCOPES = {
+    "none": frozenset({"command_execute"}),
+    "read_workspace": frozenset({"command_execute", "workspace_read"}),
+    "write_workspace": frozenset({"command_execute", "workspace_read", "workspace_write"}),
+}
+_COMMAND_KEYS = {"executable", "description", "fixed_args", "args", "timeout_s", "access",
+                 "audit_args", "sha256"}
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _ARG_KEYS = {"kind", "min", "max", "pattern", "max_length"}
 
 
@@ -102,9 +139,42 @@ class CommandSpec:
     fixed_args: tuple[str, ...]
     args: ArgSpec
     timeout_s: int | None
+    access: str = "none"
+    audit_args: bool = False
+    sha256: str | None = None
+    fingerprint: tuple = ()
+
+    @property
+    def required_scopes(self) -> frozenset[str]:
+        return REQUIRED_SCOPES[self.access]
 
 
-def check_executable(path: str, workspace: Path) -> None:
+def fingerprint(st: os.stat_result) -> tuple:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_mode, st.st_uid, st.st_gid)
+
+
+def file_sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 16), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _check_trusted_location(path: str, trust: str) -> None:
+    """The file and every ancestor directory must be non-writable by this account."""
+    p = Path(path)
+    for node in [p, *p.parents]:
+        st = os.stat(node)
+        if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise ConfigError(f"'{node}' is group- or world-writable; executable '{path}' is not trustworthy")
+        if os.access(node, os.W_OK):
+            raise ConfigError(f"'{node}' is writable by the gateway account; executable '{path}' is not trustworthy")
+        if trust == "strict" and st.st_uid != 0:
+            raise ConfigError(f"'{node}' is not owned by root (executable_trust: strict)")
+
+
+def check_executable(path: str, workspace: Path, trust: str = "strict") -> os.stat_result:
     """Raise ConfigError unless ``path`` is acceptable as an approved executable."""
     if not isinstance(path, str) or not path.startswith("/") or os.path.normpath(path) != path:
         raise ConfigError("executable must be an absolute, normalised path")
@@ -126,6 +196,8 @@ def check_executable(path: str, workspace: Path) -> None:
         raise ConfigError(f"executable '{path}' is group- or world-writable")
     if not os.access(path, os.X_OK):
         raise ConfigError(f"executable '{path}' is not executable")
+    _check_trusted_location(path, trust)
+    return st
 
 
 def _parse_args(cid: str, data: Any) -> ArgSpec:
@@ -165,16 +237,17 @@ class CommandPolicy:
         self.digest = digest
 
     @classmethod
-    def load(cls, path: Path, workspace: Path, max_timeout_s: int) -> "CommandPolicy":
+    def load(cls, path: Path, workspace: Path, max_timeout_s: int, trust: str = "strict") -> "CommandPolicy":
         try:
             raw = Path(path).read_bytes()
             data = json.loads(raw)
         except (OSError, json.JSONDecodeError) as exc:
             raise ConfigError(f"cannot load command policy: {type(exc).__name__}") from exc
-        return cls.from_dict(data, workspace, max_timeout_s, hashlib.sha256(raw).hexdigest())
+        return cls.from_dict(data, workspace, max_timeout_s, hashlib.sha256(raw).hexdigest(), trust)
 
     @classmethod
-    def from_dict(cls, data: Any, workspace: Path, max_timeout_s: int, digest: str = "") -> "CommandPolicy":
+    def from_dict(cls, data: Any, workspace: Path, max_timeout_s: int, digest: str = "",
+                  trust: str = "strict") -> "CommandPolicy":
         if not isinstance(data, dict) or set(data) != {"version", "commands"}:
             raise ConfigError("policy must be an object with exactly 'version' and 'commands'")
         if data["version"] != 1:
@@ -187,7 +260,20 @@ class CommandPolicy:
                 raise ConfigError(f"invalid command id {cid!r}")
             if not isinstance(entry, dict) or set(entry) - _COMMAND_KEYS or "executable" not in entry:
                 raise ConfigError(f"{cid}: invalid command entry")
-            check_executable(entry["executable"], workspace)
+            st = check_executable(entry["executable"], workspace, trust)
+            access = entry.get("access")
+            if access not in ACCESS_LEVELS:
+                raise ConfigError(f"{cid}: 'access' must be one of {ACCESS_LEVELS}")
+            audit_args = entry.get("audit_args", "redact")
+            if audit_args not in ("record", "redact"):
+                raise ConfigError(f"{cid}: 'audit_args' must be 'record' or 'redact'")
+            pin = entry.get("sha256")
+            if pin is not None and (not isinstance(pin, str) or not SHA256_RE.match(pin)):
+                raise ConfigError(f"{cid}: 'sha256' must be 64 lowercase hex characters")
+            if pin is None and trust == "strict":
+                raise ConfigError(f"{cid}: a 'sha256' pin is required (executable_trust: strict)")
+            if pin is not None and file_sha256(entry["executable"]) != pin:
+                raise ConfigError(f"{cid}: executable content does not match its sha256 pin")
             fixed = entry.get("fixed_args", [])
             if (not isinstance(fixed, list) or len(fixed) > 16
                     or not all(isinstance(a, str) and len(a) <= 256 and "\x00" not in a for a in fixed)):
@@ -199,8 +285,11 @@ class CommandPolicy:
             desc = entry.get("description", "")
             if not isinstance(desc, str) or len(desc) > 200:
                 raise ConfigError(f"{cid}: description must be a string of at most 200 characters")
-            commands[cid] = CommandSpec(cid, entry["executable"], desc, tuple(fixed),
-                                        _parse_args(cid, entry.get("args")), timeout)
+            args = _parse_args(cid, entry.get("args"))
+            if args.kind == "workspace_path" and args.max_count and access == "none":
+                raise ConfigError(f"{cid}: commands taking workspace paths must declare workspace access")
+            commands[cid] = CommandSpec(cid, entry["executable"], desc, tuple(fixed), args, timeout,
+                                        access, audit_args == "record", pin, fingerprint(st))
         return cls(commands, digest)
 
     def ids(self) -> list[str]:
@@ -214,10 +303,20 @@ class CommandPolicy:
 
     def describe(self) -> list[dict[str, Any]]:
         return [
-            {"command": s.id, "description": s.description, "args": s.args.describe(),
-             "timeout_s": s.timeout_s}
+            {"command": s.id, "description": s.description, "access": s.access,
+             "args": s.args.describe(), "timeout_s": s.timeout_s, "pinned": s.sha256 is not None}
             for s in (self._commands[k] for k in self.ids())
         ]
+
+    @staticmethod
+    def verify_unchanged(spec: CommandSpec) -> None:
+        """Deny execution if the executable changed since the policy was loaded."""
+        try:
+            st = os.stat(spec.executable, follow_symlinks=False)
+        except OSError:
+            raise GatewayError("policy_denied", "approved executable is missing") from None
+        if fingerprint(st) != spec.fingerprint:
+            raise GatewayError("policy_denied", "approved executable changed since the policy was loaded")
 
     def build_argv(self, spec: CommandSpec, args: list[str], workspace: Workspace) -> list[str]:
         a = spec.args

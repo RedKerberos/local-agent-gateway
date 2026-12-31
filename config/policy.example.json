@@ -4,35 +4,67 @@
     "echo": {
       "executable": "/usr/bin/echo",
       "description": "Print plain text (letters, digits, spaces and . , : = + _).",
-      "args": {"kind": "text", "min": 0, "max": 8, "pattern": "^[A-Za-z0-9 _.,:=+]{1,128}$"},
-      "timeout_s": 5
+      "args": {
+        "kind": "text",
+        "min": 0,
+        "max": 8,
+        "pattern": "^[A-Za-z0-9 _.,:=+]{1,128}$"
+      },
+      "timeout_s": 5,
+      "access": "none"
     },
     "list": {
       "executable": "/usr/bin/ls",
       "description": "Long listing of workspace paths.",
-      "fixed_args": ["-la", "--"],
-      "args": {"kind": "workspace_path", "min": 0, "max": 4},
-      "timeout_s": 10
+      "fixed_args": [
+        "-la",
+        "--"
+      ],
+      "args": {
+        "kind": "workspace_path",
+        "min": 0,
+        "max": 4
+      },
+      "timeout_s": 10,
+      "access": "read_workspace"
     },
     "wc": {
       "executable": "/usr/bin/wc",
       "description": "Line, word and byte counts of workspace files.",
-      "fixed_args": ["--"],
-      "args": {"kind": "workspace_path", "min": 1, "max": 8},
-      "timeout_s": 10
+      "fixed_args": [
+        "--"
+      ],
+      "args": {
+        "kind": "workspace_path",
+        "min": 1,
+        "max": 8
+      },
+      "timeout_s": 10,
+      "access": "read_workspace"
     },
     "sha256sum": {
       "executable": "/usr/bin/sha256sum",
       "description": "SHA-256 digests of workspace files.",
-      "fixed_args": ["--"],
-      "args": {"kind": "workspace_path", "min": 1, "max": 8},
-      "timeout_s": 30
+      "fixed_args": [
+        "--"
+      ],
+      "args": {
+        "kind": "workspace_path",
+        "min": 1,
+        "max": 8
+      },
+      "timeout_s": 30,
+      "access": "read_workspace"
     },
     "date-utc": {
       "executable": "/usr/bin/date",
       "description": "Current UTC date and time (ISO 8601).",
-      "fixed_args": ["-u", "--iso-8601=seconds"],
-      "timeout_s": 5
+      "fixed_args": [
+        "-u",
+        "--iso-8601=seconds"
+      ],
+      "timeout_s": 5,
+      "access": "none"
     }
   }
 }

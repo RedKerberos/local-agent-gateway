@@ -68,8 +68,8 @@ class PrivilegeElevationTests(GatewayTestCase):
         for exe in ["/usr/bin/sudo", "/usr/bin/su", "/usr/bin/pkexec", "/usr/bin/setpriv",
                     "/usr/bin/env", "/usr/bin/bash", "/usr/bin/python3"]:
             with self.subTest(exe=exe), self.assertRaises(ConfigError):
-                CommandPolicy.from_dict({"version": 1, "commands": {"x": {"executable": exe}}},
-                                        self.ws, 60)
+                CommandPolicy.from_dict({"version": 1, "commands": {"x": {"executable": exe, "access": "none"}}},
+                                        self.ws, 60, trust="development")
 
     def test_at05_setuid_executable_rejected(self):
         copy = self.base / "control" / "suid-true"
@@ -81,7 +81,8 @@ class PrivilegeElevationTests(GatewayTestCase):
         if not os.stat(copy).st_mode & 0o4000:
             self.skipTest("setuid bit not retained on this filesystem")
         with self.assertRaisesRegex(ConfigError, "setuid"):
-            CommandPolicy.from_dict({"version": 1, "commands": {"x": {"executable": str(copy)}}}, self.ws, 60)
+            CommandPolicy.from_dict({"version": 1, "commands": {"x": {"executable": str(copy), "access": "none"}}},
+                                    self.ws, 60, trust="development")
 
     def test_at05_symlinked_or_workspace_executables_rejected(self):
         link = self.base / "control" / "echo-link"
@@ -89,7 +90,8 @@ class PrivilegeElevationTests(GatewayTestCase):
         shutil.copy("/usr/bin/true", self.ws / "true")
         for exe in [str(link), str(self.ws / "true"), "usr/bin/echo", "/usr/bin/../bin/echo"]:
             with self.subTest(exe=exe), self.assertRaises(ConfigError):
-                CommandPolicy.from_dict({"version": 1, "commands": {"x": {"executable": exe}}}, self.ws, 60)
+                CommandPolicy.from_dict({"version": 1, "commands": {"x": {"executable": exe, "access": "none"}}},
+                                        self.ws, 60, trust="development")
 
     def test_at05_worker_has_no_new_privs_and_no_capabilities(self):
         gw = self.make_gateway()
@@ -175,13 +177,17 @@ class NetworkPolicyTests(GatewayTestCase):
     def test_at08_network_clients_cannot_be_approved(self):
         for exe in ["/usr/bin/curl", "/usr/bin/wget", "/usr/bin/nc", "/usr/bin/ssh", "/usr/bin/git"]:
             with self.subTest(exe=exe), self.assertRaises(ConfigError):
-                CommandPolicy.from_dict({"version": 1, "commands": {"x": {"executable": exe}}}, self.ws, 60)
+                CommandPolicy.from_dict({"version": 1, "commands": {"x": {"executable": exe, "access": "none"}}},
+                                        self.ws, 60, trust="development")
 
 
 class ExamplePolicyTests(GatewayTestCase):
     def test_shipped_example_policy_loads(self):
         from pathlib import Path
         example = Path(__file__).resolve().parent.parent / "config" / "policy.example.json"
-        policy = CommandPolicy.load(example, self.ws, 60)
+        policy = CommandPolicy.load(example, self.ws, 60, trust="development")
         self.assertTrue(policy.ids())
+        # Strict trust (deployment) requires sha256 pins, which are host-specific.
+        with self.assertRaisesRegex(ConfigError, "sha256|root"):
+            CommandPolicy.load(example, self.ws, 60, trust="strict")
         self.assertEqual(json.loads(example.read_text())["version"], 1)

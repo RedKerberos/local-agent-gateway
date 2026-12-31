@@ -12,6 +12,8 @@ The following system programs are used if present. They are part of the base OS,
 |---|---|
 | `/usr/bin/echo`, `ls`, `wc`, `sha256sum`, `date` | Example approved commands (`config/policy.example.json`) |
 | `/usr/bin/sleep`, `yes`, `printenv`, `grep`, `id` | Test-only approved commands (synthetic limit and isolation tests) |
+| `/usr/bin/setpriv`, `/usr/bin/prlimit` (util-linux 2.39.3 on GLaDOS-Dev) | Worker launcher (GW-004): no_new_privs, clearing inheritable and ambient capabilities, rlimits. Standard unprivileged tools, not custom privileged executables |
+| `/usr/bin/sh`, `/usr/bin/setsid` | Tests only: process-tree containment tests call the worker directly, bypassing the policy |
 | `/usr/bin/bwrap` (bubblewrap) | `bwrap` isolation mode. Present on GLaDOS-Dev; namespaces are unavailable inside the managed sandbox |
 
 ## Approval request: MCP Python SDK

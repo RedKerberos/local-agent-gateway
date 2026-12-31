@@ -1,11 +1,11 @@
 # Architecture
 
-**Recorded:** 2026-12-31 (Session 19, assignment 19.25.1)
-**Status:** The v0.0.2 prototype is implemented. The deployment architecture is a **proposal** and needs owner and architecture approval.
+**Recorded:** 2026-12-31 (Session 19: assignment 19.25.1; revised in WP04A)
+**Status:** The v0.0.2 prototype is implemented. The WP01–WP03 foundation was accepted by independent review. The deployment architecture is a **proposal**: security acceptance and deployment approval are withheld.
 
 ## Principles
 
-The design is local-first and uses deterministic, externally enforced permissions with least privilege. Authority is explicit and revocable, the system is usable manually without AI, execution is auditable, and failures are fail-closed. Recurring costs should stay minimal. Mature OS facilities (systemd, bubblewrap, Unix accounts, rlimits) are preferred over custom security infrastructure. Development, deployment and administrative authority are kept separate.
+The design is local-first and uses deterministic, externally enforced permissions with least privilege. Authority is explicit and revocable, and owner-controlled. The system is usable manually without AI, execution is auditable, and failures are fail-closed. Recurring costs should stay minimal. Mature OS facilities (systemd, bubblewrap, util-linux, Unix accounts) are preferred over custom security infrastructure. Development, deployment and administrative authority are kept separate.
 
 AI instructions are not security boundaries. Every control below is enforced in code or by the OS, whatever the AI client does.
 
@@ -20,70 +20,111 @@ AI instructions are not security boundaries. Every control below is enforced in 
 └─────────┬────────────┘
           │  MCP JSON-RPC over a local Unix socket (proposed)
           ▼
-┌──────────────────────────────────────────────────────────┐ identity: agent-gateway
-│ 2. Gateway policy & request validation (service.py)      │ (no credentials;
-│    schema → session check → audit → policy → handler     │  systemd-sandboxed)
-│ 4. Session lifecycle (session.py)                        │
-│ 5. Protected audit records (audit.py)                    │
-│          │ argv built from policy, sanitised env          │
-│          ▼                                                │
-│ 3. Restricted execution worker (worker.py+isolation.py)  │
-│    rlimits, no_new_privs, process group, bwrap namespaces│
-└──────────────────────────────────────────────────────────┘
+┌───────────────────────────────────────────────────────────┐ identity: agent-gateway
+│ 0. Startup guard: identity/capabilities, policy trust,     │ (no credentials,
+│    audit lock+anchor, owner grant, launcher probe          │  systemd-sandboxed)
+│ 2. Policy & request validation (service.py, policy.py)     │
+│ 4. Session lifecycle + admission lock (session.py)         │
+│    owner grant window/scopes/revocation (authority.py)     │
+│    budgets (budget.py), fault latch                        │
+│ 5. Audit (audit.py), screening (sensitive.py)              │
+│          │ argv from policy, fresh env                     │
+│          ▼                                                 │
+│ 3. Worker (worker.py): setpriv → prlimit → [bwrap] → cmd   │
+│    process group + containment verification               │
+└───────────────────────────────────────────────────────────┘
           ▲
-          │ installs/approves units, policy, accounts; reads audit
- 6. Trusted administrator / deployment authority (owner, root)
+          │ issues grants, installs units/policy/accounts, reads audit + journal
+ 6. Trusted owner / administrator (root)
 ```
+
+### 0. Startup guard
+
+The gateway refuses to start, and so admits no request, unless all of the following hold:
+
+1. The account is unprivileged: no UID or GID 0, no group 0, and no permitted, effective, inheritable or ambient capabilities (GW-010).
+2. Every policy executable passes the trust checks (GW-007).
+3. The audit log can be locked exclusively and its chain and anchor verify (GW-006).
+4. A valid, unused owner grant exists for this policy and workspace (GW-002).
+
+If the launcher probe or the configured isolation fails, the gateway still starts, but command execution is refused (fail closed).
 
 ### 1. MCP transport
 
-This layer carries MCP messages between the AI client and the gateway. In v0.0.1 it was the OpenAI tunnel-client running as `agent-pilot` with temporarily injected API credentials. The transport is untrusted from the gateway's point of view: it can send any request. The adapter (`mcp_server.py`) holds no policy. It converts MCP `tools/list` and `tools/call` requests into `Gateway.list_tools()` and `Gateway.call()`.
+This layer carries MCP messages between the AI client and the gateway. It is untrusted. The adapter (`mcp_server.py`) holds no policy. It is untested until the SDK is approved.
 
-### 2. Gateway policy and request validation
+### 2. Policy and request validation
 
-`service.py` defines nine tools, each with an explicit, bounded JSON schema. `Gateway.call` handles every request in a fixed order:
-
-1. Reject unknown tools.
-2. Validate the arguments deterministically (`schema.py`).
-3. Require an active session.
-4. Write a `tool_request` audit record. If that fails, stop.
-5. Run the handler, which applies the workspace and command policy.
-6. Write a `tool_result` audit record. If that fails, stop the session.
-
-`policy.py` holds the command allowlist. Clients name a command ID. They never supply an executable, a shell expression, an environment or a working directory. Arguments are either pattern-checked text (which cannot begin with `-`) or workspace paths (validated and passed as `./path`). Load-time checks reject symlinked, setuid/setgid, writable or in-workspace executables, as well as shells, interpreters, launchers, privilege tools and network clients.
-
-`workspace.py` confines file operations with lexical validation, followed by a walk over directory file descriptors with `O_NOFOLLOW` at every component. Hard-linked and special files are refused, and writes are atomic with mode 0640.
+There are nine tools with explicit, bounded JSON schemas. The command policy is a capability catalogue. Each command declares its `access` (`none`, `read_workspace`, `write_workspace`), its argument rules, an optional `sha256` pin and its audit treatment. Clients name a command ID; they never supply an executable, shell, environment or working directory. Executable trust is checked at load and the executable's identity is re-checked before each execution. See `policy.py` for the rules, and the threat model for the races that remain.
 
 ### 3. Restricted execution worker
 
-`worker.py` starts approved commands with `shell=False`, a fresh environment and stdin from `/dev/null`. Each command gets its own session and process group, rlimits (CPU, address space, file size, open files, no core), umask 027 and `PR_SET_NO_NEW_PRIVS`. Output is capped per stream, and an overflow kills the process group. There are per-command and global timeouts, and the number of concurrent jobs is bounded (excess requests are refused, not queued). Cancellation uses SIGKILL on the process group.
+The worker uses `Popen` without `preexec_fn` (GW-004). Restrictions are applied by `execve` through `setpriv` (no_new_privs, clearing inheritable and ambient capabilities) and `prlimit` (CPU, address space, file size, open files, no core). An optional bubblewrap layer adds namespace isolation. Each job gets a fresh environment, stdin from `/dev/null`, capped output, a timeout, a bounded number of concurrent jobs, and its own session and process group.
 
-`isolation.py` selects the OS isolation back end:
+**Termination (GW-005):** a job reports *requested* termination separately from *verified* containment. After each job, the remaining process-group members are killed. Containment is `verified` only once the kernel reports the group empty and the output pipes have closed. Otherwise the gateway latches a security fault.
 
-- `none`: development only. **This is not OS isolation**, and `session_status` reports `os_isolated: false`.
-- `bwrap`: bubblewrap with every namespace unshared (network, PID, IPC, UTS, user, cgroup), a read-only `/usr`, a private `/tmp`, and only the workspace mounted read-write. The gateway probes it at startup. If it is configured but unavailable, all command execution is refused (fail closed).
+**Containment requirements outside the application.** Process groups do not contain descendants that call `setsid()`. Complete containment needs the cgroup boundary: one systemd unit per session, with `KillMode=control-group` and `TasksMax`. Verify it by an empty `cgroup.procs` after stop. A bubblewrap PID namespace with `--die-with-parent` provides it as well. The application does not claim complete containment.
 
-### 4. Session lifecycle
+### 4. Session lifecycle, authority and admission
 
-One gateway process serves exactly one session, with a fixed TTL that cannot be extended. The session ends on expiry (timer, plus a check on every request), on client `session_terminate`, on gateway shutdown (including SIGTERM and SIGHUP in the CLI) or on an audit failure. Ending a session kills every worker and refuses every later request except `session_status`. In deployment, systemd `RuntimeMaxSec=` and `KillMode=control-group` enforce the same lifecycle independently of the gateway code.
+**Owner grant (GW-002).** The owner issues a grant with `issue-grant` and installs it, root-owned, in deployment. The grant fixes:
 
-### 5. Protected audit records
+- an absolute window;
+- a maximum number of sessions, counted from the verified audit log;
+- scopes (`workspace_read`, `workspace_write`, `command_execute`);
+- the policy hash and the workspace.
 
-`audit.py` writes JSON Lines records with a sequence number, a timestamp, the event, the session, the data and the previous record's hash. Each record's SHA-256 covers all its other fields. The log lives outside the workspace, is opened `O_APPEND|O_NOFOLLOW` with mode 0600, and must be owned by the gateway account with no group or other permissions. The gateway verifies the existing chain at startup and refuses to start if it is broken. File contents and command output are never logged, only sizes and SHA-256 digests. `audit_mirror_stderr` sends a second copy to the systemd journal in deployment.
+A session is bounded by `min(TTL, not_after)` and cannot be renewed. Reconnecting starts a new process, which consumes another use or is refused. Removing or changing the grant file revokes the running session at the next admission.
 
-### 6. Trusted administrator and deployment authority
+**Admission (GW-001).** Revocation by any route (expiry, client termination, owner revocation, security fault, shutdown) and every side-effecting step (spawn plus job registration, write, read) are serialised by one lock. Nothing is admitted after revocation. A spawn in progress completes registration, and its job is then killed and verified.
 
-The owner, acting as administrator, creates the accounts, installs the code read-only, writes the configuration and policy (root-owned, read-only to the gateway), installs and activates the systemd units, and independently verifies OS-level controls. The development implementer has none of these powers. The proposed files are in [deploy/](../deploy/README.md).
+**Budgets (GW-008)** cover requests, commands, execution seconds (reserved at start, refunded at end), bytes written, output bytes, and workspace size and entries.
 
-## Proposed deployment (requires approval)
+**Fault latch (GW-003).** Any audit failure, on any path including asynchronous worker completion, and any unverified containment latches a security fault. The fault refuses all requests and runs one emergency stop. Recovery requires owner investigation and a new grant, and a gateway restart.
 
-- **Identity separation:** the transport runs as `agent-pilot` and is the only holder of tunnel or API credentials. The gateway and its workers run as `agent-gateway`, which has no credentials, no login shell, no sudo and no group membership giving access to `agent-pilot` files.
-- **Connection:** a systemd socket unit listens on `/run/local-agent-gateway/mcp.sock` (mode 0660, group `agent-pilot`). Each connection is handed to a new `local-agent-gateway@.service` instance (`Accept=yes`), with the socket as stdin and stdout. The gateway never inherits the transport's environment or descriptors. Each connection is one session.
-- **Network denial:** `PrivateNetwork=yes`, `IPAddressDeny=any` and `RestrictAddressFamilies=AF_UNIX` on the gateway service. These apply to every worker, with or without bubblewrap.
-- **Worker separation from gateway files:** bubblewrap hides the audit directory, configuration, `/proc` of the gateway and the rest of the filesystem from workers.
+### 5. Audit and sensitive-information handling
 
-**Open architectural questions:**
+The audit log is JSON Lines and hash-chained. It is held under an exclusive `flock`, so there is a single writer. Checkpoints `(seq, hash)` go to an anchor file in a separate directory and, through the stderr mirror, to journald in deployment. `audit-verify --expect-seq/--expect-hash` checks the log against an independent checkpoint (GW-006).
 
-1. Can tunnel-client reach an MCP server over a Unix socket? If not, which local transport should be used (stdio bridge, or streamable HTTP on loopback with authentication)? v0.0.1 used only tunnel-client's embedded demonstration tools.
+Audit records contain no contents or output. Text arguments are recorded as length only by default, and paths can be recorded as digests. Returned content passes through the `Screen` interface (built-in pattern redaction or blocking), which is the integration point for the owner's safe-share utility (GW-009).
+
+### 6. Trusted owner and administrator
+
+The owner, acting as administrator:
+
+- creates the accounts and installs the code read-only;
+- writes the configuration, the policy (pinned with `policy-pin`) and the grants (root-owned);
+- installs and activates the systemd units;
+- collects the journal checkpoints;
+- independently verifies the OS-level controls.
+
+The development implementer has none of these powers. The proposed files are in [deploy/](../deploy/README.md).
+
+## Implemented, external and deferred: summary
+
+| Concern | Implemented and tested here | Proposed external enforcement | Target-environment verification |
+|---|---|---|---|
+| Admission and revocation | Admission lock; deterministic race tests | — | Repeat the race tests on the target |
+| Owner authority | Grant window, uses, scopes, revocation, policy and workspace binding | Root-owned grant directory; owner timer stopping the socket at `not_after` | Grant not writable by `agent-gateway`; expiry stops the unit |
+| Privilege | Startup refusal; setpriv NNP and capability clearing | `User=`, `NoNewPrivileges`, empty `CapabilityBoundingSet`, `RestrictSUIDSGID` | `systemd-analyze security`; run the GW-010 tests as root and expect refusal |
+| Process containment | Process-group kill and verification; fault on unverified | Per-session unit, `KillMode=control-group`, `TasksMax`; bwrap PID namespace | No tasks remain in the cgroup after stop, expiry or disconnect |
+| Network | Network clients forbidden in policy | `PrivateNetwork`, `IPAddressDeny=any`, `AF_UNIX` only; bwrap network namespace | Only `lo` is visible; connections fail |
+| Filesystem races | Lexical checks, `O_NOFOLLOW` walk, identity re-check | Read-only `/usr`; bwrap; workspace mounted `noexec,nosuid,nodev` | Mount options; bwrap positive test |
+| Storage and resources | Session budgets; rlimits | Fixed-size workspace filesystem or quota; `MemoryMax`, `CPUQuota` | Fill test against the quota |
+| Audit integrity | flock; chain; anchor; journald mirror; checkpoint verification | Journald as protected destination; owner-side checkpoint comparison | Truncate or rewrite the log and confirm detection against the journal |
+| Sensitive information | Argument redaction; path digests; output screening | Safe-share adapter (pending its interface) | Review audit samples |
+
+**Deferred production requirements:**
+
+- tamper-proof remote audit shipping;
+- per-action human approval;
+- a separate worker account (this needs a privileged launcher and architectural approval);
+- formal data-loss prevention;
+- multi-user authorisation.
+
+## Open architectural questions
+
+1. Can tunnel-client reach an MCP server over a Unix socket? If not, which local transport should be used? v0.0.1 used only its embedded tools.
 2. Are unprivileged user namespaces available to `agent-gateway` on the target host? bubblewrap needs them.
-3. Should a separate worker account replace or complement the bubblewrap mount separation? That would need a privileged launcher and therefore architectural approval.
+3. Should a separate worker account replace or complement bubblewrap? That needs a privileged launcher and approval.
+4. What is the interface of the owner's safe-share utility, so that a `Screen` adapter can be written?

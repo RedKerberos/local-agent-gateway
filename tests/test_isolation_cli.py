@@ -56,7 +56,9 @@ class CliTests(GatewayTestCase):
     def cli(self, *args):
         cfg = self.base / "control" / "gateway.json"
         cfg.write_text(json.dumps({"workspace": str(self.config.workspace), "policy_path": str(self.policy_path),
-                                   "audit_path": str(self.audit_path), "audit_fsync": False}))
+                                   "audit_path": str(self.audit_path), "grant_path": str(self.grant_path),
+                                   "audit_anchor_path": str(self.anchor_path), "executable_trust": "development",
+                                   "grant_require_root_owned": False, "audit_fsync": False}))
         env = {"PATH": "/usr/bin:/bin", "PYTHONPATH": str(ROOT / "src"), "LANG": "C.UTF-8"}
         return subprocess.run([sys.executable, "-s", "-m", "local_agent_gateway", "--config", str(cfg), *args],
                               capture_output=True, text=True, env=env, timeout=60, cwd=str(self.base))

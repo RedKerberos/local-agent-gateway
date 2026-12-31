@@ -2,9 +2,16 @@
   "workspace": "/var/lib/local-agent-gateway/workspace",
   "policy_path": "/etc/local-agent-gateway/policy.json",
   "audit_path": "/var/log/local-agent-gateway/audit.jsonl",
+  "grant_path": "/etc/local-agent-gateway/grants/current.json",
   "isolation": "bwrap",
+  "executable_trust": "strict",
+  "grant_require_root_owned": true,
+  "expected_user": "agent-gateway",
   "audit_fsync": true,
   "audit_mirror_stderr": true,
+  "audit_anchor_path": "/var/lib/local-agent-gateway/anchor/audit-anchor.json",
+  "audit_paths": "record",
+  "output_screening": "redact",
   "limits": {
     "max_read_bytes": 262144,
     "max_write_bytes": 262144,
@@ -12,6 +19,11 @@
     "default_timeout_s": 10,
     "max_timeout_s": 60,
     "max_concurrent_jobs": 2,
-    "session_ttl_s": 3600
+    "session_ttl_s": 3600,
+    "max_session_requests": 1000,
+    "max_session_commands": 200,
+    "max_session_command_seconds": 900,
+    "max_session_write_bytes": 8388608,
+    "max_workspace_bytes": 67108864
   }
 }

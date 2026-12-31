@@ -1,0 +1,18 @@
+# PROPOSED — v0.0.2 prototype. NOT INSTALLED, NOT ACTIVATED, NOT APPROVED.
+# Fixed-size, non-executable workspace filesystem (GW-007, GW-008).
+# The image is created once by the administrator, e.g.:
+#   truncate -s 256M /var/lib/local-agent-gateway/workspace.img
+#   mkfs.ext4 -q -m 0 /var/lib/local-agent-gateway/workspace.img
+# After the first mount: chown agent-gateway:agent-gateway and chmod 0750 the mount point root.
+
+[Unit]
+Description=Local Agent Gateway workspace (fixed-size, noexec) (PROPOSED prototype)
+
+[Mount]
+What=/var/lib/local-agent-gateway/workspace.img
+Where=/var/lib/local-agent-gateway/workspace
+Type=ext4
+Options=loop,noexec,nosuid,nodev,noatime
+
+[Install]
+WantedBy=local-fs.target

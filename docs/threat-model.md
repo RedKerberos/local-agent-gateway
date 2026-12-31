@@ -1,43 +1,60 @@
 # Threat model
 
-**Recorded:** 2026-12-31 (Session 19, assignment 19.25.1)
+**Recorded:** 2026-12-31 (Session 19, assignment 19.25.1; revised in WP04A)
 **Scope:** v0.0.2 prototype and its proposed deployment.
-**Status:** Draft for independent review.
+**Status:** Draft for independent review. Security acceptance is withheld.
 
 ## Assets
 
 1. Tunnel and API credentials held by the transport identity (`agent-pilot`).
 2. Host integrity: accounts, privileges, system configuration and other projects.
-3. Gateway control files: configuration, command policy, audit log.
-4. Workspace contents. Synthetic only in this version.
+3. Gateway control files: configuration, command policy, authority grants, audit log and anchor.
+4. Workspace contents. Synthetic only.
 5. Availability of the host: CPU, memory, disk and processes.
 
 ## Adversaries and assumptions
 
-- **A1 — Misbehaving or manipulated AI client.** This includes prompt injection from content the AI reads. It can send any sequence of well- or ill-formed tool calls. It is the primary adversary.
-- **A2 — Compromised transport.** Tunnel-client or the network path is under attacker control. It can do anything A1 can, and it holds the transport credentials. The gateway must not *increase* what it can reach.
-- **A3 — Malicious workspace content.** Files or symlinks planted in the workspace, for example by an earlier session or by another tool.
-- **Trusted:** the administrator, the kernel, systemd, bubblewrap, the Python interpreter, the approved executables and the policy author. Policy mistakes are mitigated by load-time checks (defence in depth), but the policy is still trusted.
+- **A1 — Misbehaving or manipulated AI client** (including prompt injection). This is the primary adversary.
+- **A2 — Compromised transport.** It has A1's abilities plus the transport credentials. The gateway must not increase its reach.
+- **A3 — Malicious workspace content**, such as planted files or symlinks.
+- **A4 — A worker process tree** that tries to outlive its job or tamper with gateway files.
+- **Trusted:** the owner and administrator, the kernel, systemd, bubblewrap, util-linux `setpriv`/`prlimit`, CPython, the approved executables and the policy author.
 
 ## Threats and controls
 
-| # | Threat | Control (status) |
+**Status legend:**
+- **[T]** implemented and tested at application level.
+- **[P]** proposed external enforcement (`deploy/`).
+- **[V]** needs verification in the target environment.
+- **[R]** residual risk.
+
+| # | Threat | Controls |
 |---|---|---|
-| T1 | Arbitrary command execution or shell injection | Allowlist of command IDs; `shell=False`; executables fixed by policy; text arguments matched by pattern and unable to start with `-`; shells, interpreters and launchers rejected at policy load (**implemented, tested**) |
-| T2 | Executing code the agent wrote | Writes are created 0640 (no execute bit); executables inside the workspace are rejected; interpreters are forbidden (**implemented, tested**). Approved tools that execute config files (e.g. `git`, `make`, `find -exec`, `sed e`) are forbidden |
-| T3 | Workspace escape by traversal, absolute paths or symlinks | Lexical validation; `O_NOFOLLOW` walk over directory descriptors; symlinks never followed (**implemented, tested**). In deployment, bubblewrap mounts only the workspace (**proposed, deferred**) |
-| T4 | Escape through hard links, FIFOs or devices | Regular files only; `st_nlink == 1` required; FIFOs opened non-blocking and refused (**implemented, tested**) |
-| T5 | Race between path check and use for command path arguments | **Residual (application level).** A symlink substituted between validation and the command opening the path would be followed by that command. Mitigations: approved commands cannot create symlinks; jobs are short; in deployment, bubblewrap makes the workspace the entire visible filesystem, so an escape reaches nothing else (**deferred**) |
-| T6 | Privilege elevation (sudo, setuid, capabilities) | Privilege tools forbidden; setuid/setgid executables rejected; `PR_SET_NO_NEW_PRIVS` set for every worker (**implemented, tested**). In deployment: `NoNewPrivileges=yes`, an empty `CapabilityBoundingSet=` and `RestrictSUIDSGID=yes` (**proposed, deferred**) |
-| T7 | Theft of transport credentials | Worker environment rebuilt from scratch; descriptors close-on-exec (**implemented, tested at application level**). In development the worker has the **same UID** as the gateway, so it could in principle read `/proc/<gateway>/environ` or same-user files, but no approved command can address those paths. Real isolation needs the separate `agent-gateway` identity and socket hand-off (**proposed, deferred**) |
-| T8 | Network access by workers (exfiltration, lateral movement) | Network clients forbidden in policy (**implemented, tested**). OS-level: bubblewrap network namespace, `PrivateNetwork=yes`, `IPAddressDeny=any` (**proposed, deferred**). In development the managed Claude sandbox blocks the network, but that is not a gateway control |
-| T9 | Resource exhaustion | Timeouts, output caps that kill on overflow, a concurrency limit, rlimits on CPU, address space, file size and open files, bounded inputs (**implemented, tested**). systemd `TasksMax`, `MemoryMax`, `CPUQuota` (**proposed**). Disk use by `file_write` is bounded per write but not in total (**limitation**) |
-| T10 | Runaway or orphaned workers after session end | Process-group SIGKILL on expiry, termination or shutdown (**implemented, tested**). systemd `KillMode=control-group`, `RuntimeMaxSec`; bubblewrap `--die-with-parent` (**proposed, deferred**) |
-| T11 | Tampering with or evading the audit trail | Log outside the workspace; strict ownership and mode; `O_APPEND|O_NOFOLLOW`; hash chain verified at startup; fail-closed on write failure (**implemented, tested**). A same-UID writer can still rewrite the entire chain, because the hash chain is evidence of tampering, not protection against it. Mitigations: journald mirror, bubblewrap hiding the log from workers, periodic off-host anchoring of the last hash (**proposed, deferred**) |
-| T12 | Modifying policy or configuration through the gateway | Both must be outside the workspace (enforced); loaded once at startup; root-owned and read-only in deployment (**implemented, partly deferred**) |
-| T13 | Information disclosure in errors or audit | Errors carry codes and short messages only, with no contents, environment or host paths; audit records sizes and digests, not contents (**implemented, tested**) |
-| T14 | Session reuse or extension | One session per process; no renewal; requests refused after the session ends (**implemented, tested**) |
+| T1 | Arbitrary command execution or shell injection | [T] allowlist of IDs; `shell=False`; fixed executables; pattern-checked text arguments with no leading `-`; shells, interpreters, launchers and network clients forbidden |
+| T2 | Executing code the agent wrote | [T] files written 0640; executables inside the workspace or in writable locations rejected; interpreters forbidden. [P] workspace mounted `noexec` |
+| T3 | Workspace escape (traversal, absolute paths, symlinks) | [T] lexical validation; `O_NOFOLLOW` descriptor walk. [P] bubblewrap mounts only the workspace |
+| T4 | Hard links, FIFOs, devices | [T] regular files only; `nlink == 1`; non-blocking open. [P] `nodev` |
+| T5 | Race between path check and use for command path arguments | [R] a symlink swapped in between validation and the command's open would be followed. Approved commands cannot create symlinks. [P] bubblewrap makes the workspace the whole visible filesystem; the workspace is a separate mount |
+| T6 | Executable substituted (GW-007) | [T] trusted-location checks (file and ancestors not writable by the gateway or by group/other); strict mode requires root ownership and a sha256 pin; identity re-checked before execution. [R] a window between the check and `execve`. [P] `ProtectSystem=strict`, bubblewrap read-only `/usr`. [V] strict mode on the target |
+| T7 | Privilege elevation, or starting with privilege (GW-010) | [T] the gateway refuses to start with UID/GID 0, group 0 or any capability; setuid executables rejected; setpriv sets NNP and clears inheritable and ambient capabilities. [P] `User=agent-gateway`, `NoNewPrivileges`, empty `CapabilityBoundingSet`, `RestrictSUIDSGID`. [V] privileged-run refusal |
+| T8 | Theft of transport credentials | [T] fresh worker environment; close-on-exec; the startup identity check. [P] separate `agent-gateway` account; socket hand-off; `InaccessiblePaths` for `agent-pilot` files. [R] in development the worker shares the gateway's UID |
+| T9 | Worker network access | [T] network clients forbidden. [P] `PrivateNetwork`, `IPAddressDeny`, `AF_UNIX` only; bwrap network namespace. [V] |
+| T10 | Resource exhaustion (GW-008) | [T] per-request limits, rlimits, session budgets (requests, commands, execution seconds, write bytes, output, workspace size and entries). [P] fixed-size workspace filesystem or quota; `MemoryMax`, `TasksMax`, `CPUQuota`. [R] budgets are per session; several sessions under one grant each get a full budget |
+| T11 | Workers outliving their session (GW-005) | [T] process-group kill after every job; containment verified (group empty, pipes closed); a fault on unverified containment. [R] a descendant that calls `setsid()` and closes its pipes cannot be detected at application level. [P] per-session cgroup with `KillMode=control-group`; bwrap PID namespace. [V] |
+| T12 | Actions after revocation (GW-001) | [T] admission lock linearises side effects with revocation; deterministic race tests |
+| T13 | Authority renewal by reconnect or replacement (GW-002) | [T] owner grant with absolute `not_after`; uses counted from the audit log; revocation by removing or changing the grant. [P] root-owned grant directory; owner timer stopping the socket. [R] if the audit log is deleted or rewritten, the use count resets (see T14) |
+| T14 | Audit tampering, truncation or forking (GW-006) | [T] exclusive flock (single writer); hash chain; anchor detecting removal of final records; fail-closed fault latch (GW-003); journald mirror option; checkpoint verification. [R] in development the anchor and the log share an owner, so rewriting both is undetected. [P] journald as protected destination with owner-side comparison. [V] |
+| T15 | Audit unavailable, but actions continue (GW-003) | [T] any audit write failure on any path latches a fault, refuses all requests and stops the session and workers |
+| T16 | Sensitive information disclosure (GW-009) | [T] audit records no contents or output; text arguments as length only; optional path digests; output screening (redact or block). [R] pattern screening misses arbitrary secrets, and the digests of low-entropy paths are guessable. [P] safe-share utility adapter |
+| T17 | Modifying policy, configuration or grants through the gateway | [T] all must be outside the workspace; loaded once; grant fingerprint re-checked. [P] root-owned and read-only to the gateway |
+
+## Remaining filesystem races and the OS confinement they need
+
+1. **Path arguments to commands (T5).** These are validated, then opened by the command, so a symlink substituted in between is followed. *Required confinement:* bubblewrap with only the workspace bind-mounted (an escape then reaches nothing else), plus a dedicated workspace mount.
+2. **Executable identity against `execve` (T6).** The identity is checked, then the path is executed. *Required confinement:* `/usr` read-only (`ProtectSystem=strict`, a bwrap `--ro-bind`) and root-owned binaries (strict trust).
+3. **Grant file (T13).** It is re-checked at each admission and every `authority_poll_s` (1 s), so revocation latency is about one second. The systemd timer provides time-based revocation independently.
+4. **Audit anchor and log (T14).** These are written in sequence and are not atomic together. A crash between the two writes leaves the anchor one record behind, which still verifies.
 
 ## Out of scope for v0.0.2
 
-Live infrastructure administration, real data, multi-user authorisation, human approval workflows for individual commands, and remote audit shipping.
+Live infrastructure administration, real data, multi-user authorisation, per-action human approval, and tamper-proof remote audit shipping.

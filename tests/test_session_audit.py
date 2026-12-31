@@ -47,7 +47,8 @@ class SessionTerminationTests(GatewayTestCase):
         self.assertEqual(self.ok(gw.call("session_status"))["state"], "expired")
         gw.close()
         ended = [x for x in self.audit_records() if x["event"] == "session_ended"]
-        self.assertEqual([(e["data"]["reason"], e["data"]["jobs_stopped"]) for e in ended], [("expired", 1)])
+        self.assertEqual([(e["data"]["reason"], e["data"]["jobs_termination_requested"],
+                           e["data"]["jobs_termination_verified"]) for e in ended], [("expired", 1, 1)])
         self.assertTrue(verify_chain(self.audit_path).ok)
 
     def test_at10_client_termination_stops_workers(self):
@@ -55,7 +56,8 @@ class SessionTerminationTests(GatewayTestCase):
         jobs = [self.ok(run(gw, "sleep", ["25"]))["job_id"] for _ in range(2)]
         pids = [gw.executor.get(gw.session.id, j).proc.pid for j in jobs]
         t = self.ok(gw.call("session_terminate"))
-        self.assertEqual((t["state"], t["jobs_stopped"]), ("terminated", 2))
+        self.assertEqual(t["state"], "terminated")
+        self.assertEqual(t["termination"], {"requested": 2, "running": 2, "verified": 2})
         for j, pid in zip(jobs, pids):
             self.assertEqual(gw.executor.get(gw.session.id, j).state, "session_terminated")
             self.assertTrue(gone(pid))
@@ -145,7 +147,12 @@ class AuditTests(GatewayTestCase):
 
         with mock.patch.object(gw.audit, "record", side_effect=failing):
             self.err(run(gw, "echo", ["x"]), "audit_unavailable")
-            self.err(gw.call("file_write", {"path": "nope.txt", "content": "x"}), "audit_unavailable")
+            # GW-003: the failure is latched; the session is stopped and everything is refused.
+            self.err(gw.call("file_write", {"path": "nope.txt", "content": "x"}), "security_fault")
+            self.err(gw.call("session_status"), "security_fault")
+        self.assertIsNotNone(gw.fault)
+        self.assertTrue(gw.wait_fault_stop(15))
+        self.assertNotEqual(gw.session.state, "active")
         self.assertEqual(gw.executor.running_count(), 0)
         self.assertEqual(len(gw.executor._jobs), 0)
         self.assertFalse((self.ws / "nope.txt").exists())
@@ -161,4 +168,6 @@ class AuditTests(GatewayTestCase):
 
         with mock.patch.object(gw.audit, "record", side_effect=failing):
             self.err(gw.call("workspace_list", {}), "audit_unavailable")
+        self.assertTrue(gw.wait_fault_stop(15))
         self.assertNotEqual(gw.session.state, "active")
+        self.err(gw.call("workspace_list", {}), "security_fault")

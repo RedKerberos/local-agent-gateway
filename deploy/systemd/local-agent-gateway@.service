@@ -8,6 +8,9 @@
 [Unit]
 Description=Local Agent Administration Gateway session %i (PROPOSED prototype)
 Documentation=file:///opt/local-agent-gateway/docs/architecture.md
+# The workspace must be its own fixed-size, noexec filesystem (GW-007, GW-008),
+# see var-lib-local\x2dagent\x2dgateway-workspace.mount; do not start without it:
+RequiresMountsFor=/var/lib/local-agent-gateway/workspace
 
 [Service]
 Type=simple
@@ -24,9 +27,14 @@ StandardError=journal
 ExecStart=/opt/local-agent-gateway/.venv/bin/python -I -m local_agent_gateway --config /etc/local-agent-gateway/gateway.json serve-mcp
 WorkingDirectory=/var/lib/local-agent-gateway/workspace
 
-# --- Session lifecycle (independent of gateway code) ---
+# --- Session lifecycle and containment (independent of gateway code; GW-002, GW-005) ---
+# One unit (and so one cgroup) per session. KillMode=control-group kills every
+# process in the cgroup, including descendants that called setsid(), when the
+# connection closes, RuntimeMaxSec elapses, or the owner stops the unit.
+# Keep RuntimeMaxSec <= the grant window; the owner's expiry timer also stops it.
 RuntimeMaxSec=3600
 KillMode=control-group
+SendSIGKILL=yes
 TimeoutStopSec=10
 Restart=no
 
@@ -56,7 +64,7 @@ ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes
 ProtectProc=invisible
-ReadWritePaths=/var/lib/local-agent-gateway/workspace /var/log/local-agent-gateway
+ReadWritePaths=/var/lib/local-agent-gateway/workspace /var/lib/local-agent-gateway/anchor /var/log/local-agent-gateway
 ReadOnlyPaths=/etc/local-agent-gateway /opt/local-agent-gateway
 InaccessiblePaths=-/home/agent-pilot
 UMask=0027

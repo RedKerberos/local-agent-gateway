@@ -54,4 +54,7 @@ Never exploit a vulnerability, test live credentials, conceal findings or expand
 - Every tool input schema must be explicit and bounded (`additionalProperties: false`, `maxLength`, `maxItems`, `maximum`). A test enforces this.
 - All tool responses use the structured envelope documented in `service.py`.
 - Policy, configuration and audit files must stay outside the agent-writable workspace. Configuration validation enforces this.
+- Authority comes only from owner-issued grants (`deploy/grant-procedure.md`). Agents never issue, install, extend or modify grants for themselves. The `issue-grant` and `policy-pin` commands are owner tooling.
+- Any audit failure or unverified worker containment must latch the security fault. Never add a path that continues after an audit failure.
+- Never add a privileged-start override or a `preexec_fn`.
 - Tests: `python3 -m unittest discover -s tests -t .`. All tests must pass before a commit.

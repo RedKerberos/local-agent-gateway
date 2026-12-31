@@ -223,6 +223,40 @@ class Workspace:
                 raise GatewayError("io_error", "write failed") from None
         return self.display(comps)
 
+    def usage(self, max_entries: int) -> int:
+        """Total size in bytes of regular files in the workspace (GW-008).
+
+        Walks directory descriptors without following symlinks. Fails closed
+        (``budget_exhausted``) if the workspace holds more than ``max_entries``
+        entries, so the walk itself stays bounded.
+        """
+        total, seen = 0, 0
+        stack = [os.open(self.root, _O_DIR)]
+        try:
+            while stack:
+                dfd = stack.pop()
+                try:
+                    for name in os.listdir(dfd):
+                        seen += 1
+                        if seen > max_entries:
+                            raise GatewayError("budget_exhausted", "workspace entry limit reached")
+                        st = self._lstat_entry(dfd, name)
+                        if st is None:
+                            continue
+                        if stat.S_ISREG(st.st_mode):
+                            total += st.st_size
+                        elif stat.S_ISDIR(st.st_mode):
+                            try:
+                                stack.append(os.open(name, _O_DIR, dir_fd=dfd))
+                            except OSError:
+                                raise GatewayError("io_error", "cannot measure workspace usage") from None
+                finally:
+                    os.close(dfd)
+        finally:
+            for fd in stack:
+                os.close(fd)
+        return total
+
     def check_exec_path(self, rel: str) -> str:
         """Validate a path argument for an approved command.
 
